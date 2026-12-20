@@ -30,22 +30,34 @@ const HOSTFWD_ERROR: &[u8] = b"Could not set up host forwarding rule";
 /// Bytes of qemu stderr to keep for detecting startup errors.
 const STDERR_SCAN_LIMIT: usize = 64 * 1024;
 
-fn build_nixos_expression(config: &RunConfig) -> Result<PathBuf> {
+/// Builds the NixOS system and returns its store path.
+///
+/// The out link is placed in a private temporary directory, so that
+/// concurrent instances in the same working directory do not race on
+/// `./result`. The out link acts as a garbage collector root, so the
+/// returned directory must be kept alive while the VM runs.
+fn build_nixos_expression(config: &RunConfig) -> Result<(tempfile::TempDir, PathBuf)> {
     let flake = format!(
         "{}#nixosConfigurations.vm.config.system.build.toplevel",
         config.flake
     );
+    let out_link_dir = tempfile::Builder::new().prefix("run-kernel-").tempdir()?;
+    let out_link = out_link_dir.path().join("result");
     Command::new("nix")
         .arg("build")
+        .arg("--out-link")
+        .arg(&out_link)
         .arg(flake)
         .spawn()?
         .wait()?
         .check_status()?;
-    Ok(std::fs::read_link("result")?)
+    let build_dir = std::fs::read_link(&out_link)?;
+    Ok((out_link_dir, build_dir))
 }
 
 pub(crate) fn run_kernel(config: &RunConfig) -> Result {
-    let build_dir = build_nixos_expression(config).context("Failed to build nixos expression")?;
+    let (_out_link_dir, build_dir) =
+        build_nixos_expression(config).context("Failed to build nixos expression")?;
 
     let virtio_daemons = config
         .shares_iter()?
