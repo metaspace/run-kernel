@@ -17,6 +17,7 @@ static_assertions = "1.1.0"
 drop_guard = "0.3.0"
 regex = "1.11.1"
 tempfile = "3.19.1"
+libc = "0.2"
 
 [build-dependencies]
 anyhow = "1"
