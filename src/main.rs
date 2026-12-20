@@ -2,6 +2,7 @@ use anyhow::Result;
 
 mod command;
 mod config;
+mod output;
 mod run;
 mod signal;
 mod terminal;

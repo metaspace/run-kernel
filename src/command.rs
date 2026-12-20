@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use static_assertions::assert_cfg;
 use std::{io, os::unix::process::CommandExt, process};
 
-use crate::config::RunConfig;
+use crate::{config::RunConfig, output::outln};
 
 pub(crate) struct Command {
     command: process::Command,
@@ -26,7 +26,7 @@ impl Command {
     }
 
     pub(crate) fn spawn(&mut self) -> std::io::Result<process::Child> {
-        println!("Running command: {:?}", &self.command);
+        outln!("Running command: {:?}", &self.command);
         self.command.spawn()
     }
 }

@@ -3,6 +3,7 @@
 use crate::{
     command::{self, CheckExitCode, Command},
     config::{self, RunConfig, Serial},
+    output::{errln, outln, Waiting},
     signal,
     terminal::TerminalGuard,
 };
@@ -111,7 +112,7 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
         signal::stop_child(&mut qemu);
     });
 
-    eprintln!("run-kernel: ssh port {ssh_port}");
+    errln!("run-kernel: ssh port {ssh_port}");
     if let Some(ssh_port_file) = &config.ssh_port_file {
         write_ssh_port_file(Path::new(ssh_port_file), ssh_port)
             .with_context(|| format!("Failed to write ssh port to {ssh_port_file}"))?;
@@ -150,12 +151,12 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
             signal::sleep_checked(Duration::from_millis(500))?;
         }
         if !ok {
-            print!("Qemu did not shut down, killing it");
+            outln!("Qemu did not shut down, killing it");
             drop(qemu_guard);
         }
     }
 
-    println!("qemu terminated");
+    outln!("qemu terminated");
 
     drop(virtio_guard);
 
@@ -230,7 +231,8 @@ fn start_qemu(config: &RunConfig, build_dir: &Path, initrd_path: &Path) -> Resul
         command.stderr(Stdio::piped());
         let mut qemu = command.spawn().context("Failed to start qemu")?;
         let qemu_stderr = qemu.stderr.take().expect("qemu stderr is piped");
-        let forwarder = thread::spawn(move || forward_qemu_stderr(qemu_stderr, std::io::stderr()));
+        let forwarder =
+            thread::spawn(move || forward_qemu_stderr(qemu_stderr, Waiting(std::io::stderr())));
 
         let status = match wait_qemu_startup(&mut qemu) {
             Ok(None) => return Ok((qemu, ssh_port)),
@@ -247,7 +249,7 @@ fn start_qemu(config: &RunConfig, build_dir: &Path, initrd_path: &Path) -> Resul
 
         let hostfwd_failed = forwarder.join().unwrap_or(false);
         if hostfwd_failed && attempt < attempts {
-            eprintln!("run-kernel: ssh port {ssh_port} is in use, retrying with another port");
+            errln!("run-kernel: ssh port {ssh_port} is in use, retrying with another port");
             continue;
         }
 

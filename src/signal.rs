@@ -8,9 +8,10 @@
 //! is done, `main` calls [`exit_with_received`] to exit with the status of
 //! the signal.
 
+use crate::output::errln;
 use anyhow::{anyhow, Result};
 use std::{
-    io::{self, Write},
+    io,
     process::{Child, ExitStatus},
     sync::atomic::{AtomicI32, Ordering},
     thread::sleep,
@@ -158,8 +159,7 @@ pub(crate) fn exit_with_received() {
         return;
     };
 
-    // stderr may be gone after a hangup, so ignore errors.
-    let _ = writeln!(io::stderr(), "run-kernel: terminated by signal {signal}");
+    errln!("run-kernel: terminated by signal {signal}");
 
     // SAFETY: Resetting a handler to the default and raising a signal have
     // no memory safety requirements.
