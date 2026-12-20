@@ -7,15 +7,28 @@ use crate::{
 use anyhow::{anyhow, Context};
 use std::{
     ffi::OsStr,
-    io::Write,
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
-    process::Stdio,
-    thread::sleep,
-    time::Duration,
+    process::{Child, ExitStatus, Stdio},
+    thread::{self, sleep},
+    time::{Duration, Instant},
 };
 
 type Result<T = ()> = anyhow::Result<T>;
 const INITRD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initrd.img"));
+
+/// Number of ports to try when the ssh forward port is picked automatically.
+const SSH_PORT_ATTEMPTS: u32 = 5;
+
+/// Time to watch qemu for an early exit, e.g. due to a failed port bind.
+const QEMU_STARTUP_GRACE: Duration = Duration::from_secs(1);
+
+/// Message qemu prints when it fails to bind a `hostfwd` port.
+const HOSTFWD_ERROR: &[u8] = b"Could not set up host forwarding rule";
+
+/// Bytes of qemu stderr to keep for detecting startup errors.
+const STDERR_SCAN_LIMIT: usize = 64 * 1024;
 
 fn build_nixos_expression(config: &RunConfig) -> Result<PathBuf> {
     let flake = format!(
@@ -69,14 +82,10 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
     initrd.write_all(INITRD)?;
     let initrd_path = initrd.into_temp_path();
 
-    let mut qemu_guard = drop_guard::guard(
-        qemu_cmd(config, &build_dir, &initrd_path)?
-            .spawn()
-            .context("Failed to start qemu")?,
-        |mut qemu| {
-            let _ = qemu.kill();
-        },
-    );
+    let (qemu, ssh_port) = start_qemu(config, &build_dir, &initrd_path)?;
+    let mut qemu_guard = drop_guard::guard(qemu, |mut qemu| {
+        let _ = qemu.kill();
+    });
 
     if config.serial == Serial::StdIO {
         qemu_guard.wait()?;
@@ -84,18 +93,18 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
     }
 
     if config.ping_ssh || config.ssh {
-        if let Err(e) = ping_vm_ssh(config) {
+        if let Err(e) = ping_vm_ssh(ssh_port) {
             return Err(e);
         }
     }
 
     if config.ssh {
-        let mut command = vm_ssh_cmd(config);
+        let mut command = vm_ssh_cmd(ssh_port);
         if let Some(ssh_command) = &config.ssh_command {
             command.arg(ssh_command);
         }
         command.spawn()?.wait()?;
-        vm_ssh_shutdown(config).context("Failed to shut down VM via ssh")?;
+        vm_ssh_shutdown(ssh_port).context("Failed to shut down VM via ssh")?;
     } else {
         qemu_guard.wait()?;
         return Ok(());
@@ -121,6 +130,101 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
     drop(virtio_guard);
 
     Ok(())
+}
+
+/// Returns a TCP port on the loopback interface that is currently free.
+///
+/// The port is released before returning, so another process may grab it
+/// before qemu binds it. [`start_qemu`] retries with a new port in that case.
+fn pick_free_port() -> Result<u16> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .context("Failed to bind a port for ssh forwarding")?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// Copies `input` to `output` and reports whether qemu failed to set up a
+/// `hostfwd` rule.
+///
+/// Only the first [`STDERR_SCAN_LIMIT`] bytes are scanned, as the error is
+/// printed during startup.
+fn forward_qemu_stderr(mut input: impl Read, mut output: impl Write) -> bool {
+    let mut scanned = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let count = match input.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let _ = output.write_all(&chunk[..count]);
+        let _ = output.flush();
+        if scanned.len() < STDERR_SCAN_LIMIT {
+            scanned.extend_from_slice(&chunk[..count]);
+        }
+    }
+    scanned
+        .windows(HOSTFWD_ERROR.len())
+        .any(|window| window == HOSTFWD_ERROR)
+}
+
+/// Polls `qemu` for [`QEMU_STARTUP_GRACE`] and returns its exit status if it
+/// exits within that time.
+fn wait_qemu_startup(qemu: &mut Child) -> Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    while start.elapsed() < QEMU_STARTUP_GRACE {
+        if let Some(status) = qemu.try_wait()? {
+            return Ok(Some(status));
+        }
+        sleep(Duration::from_millis(50));
+    }
+    Ok(None)
+}
+
+/// Starts qemu and returns the running process and the host port forwarded
+/// to the ssh port of the guest.
+///
+/// If `config.ssh_port` is 0, a free port is picked. Should qemu fail to bind
+/// it because another process took it in the meantime, a new port is picked
+/// and qemu is started again, up to [`SSH_PORT_ATTEMPTS`] times.
+fn start_qemu(config: &RunConfig, build_dir: &Path, initrd_path: &Path) -> Result<(Child, u16)> {
+    let automatic_port = config.ssh_port == 0;
+    let attempts = if automatic_port { SSH_PORT_ATTEMPTS } else { 1 };
+
+    for attempt in 1..=attempts {
+        let ssh_port = if automatic_port {
+            pick_free_port()?
+        } else {
+            config.ssh_port
+        };
+
+        let mut command = qemu_cmd(config, ssh_port, build_dir, initrd_path)?;
+        command.stderr(Stdio::piped());
+        let mut qemu = command.spawn().context("Failed to start qemu")?;
+        let qemu_stderr = qemu.stderr.take().expect("qemu stderr is piped");
+        let forwarder = thread::spawn(move || forward_qemu_stderr(qemu_stderr, std::io::stderr()));
+
+        let status = match wait_qemu_startup(&mut qemu) {
+            Ok(None) => return Ok((qemu, ssh_port)),
+            Ok(Some(status)) => status,
+            Err(error) => {
+                let _ = qemu.kill();
+                return Err(error);
+            }
+        };
+
+        if status.success() {
+            return Ok((qemu, ssh_port));
+        }
+
+        let hostfwd_failed = forwarder.join().unwrap_or(false);
+        if hostfwd_failed && attempt < attempts {
+            eprintln!("run-kernel: ssh port {ssh_port} is in use, retrying with another port");
+            continue;
+        }
+
+        return Err(anyhow!("qemu exited during startup: {status}"));
+    }
+
+    unreachable!("the last attempt always returns")
 }
 
 fn virtiofs_get_socket_path(config: &RunConfig, path: &Path) -> Result<PathBuf> {
@@ -153,14 +257,11 @@ fn virtiofsd_cmd(config: &RunConfig, tag: &str, path: &Path) -> Result<Command> 
     Ok(command)
 }
 
-fn vm_ssh_cmd(_config: &RunConfig) -> Command {
+fn vm_ssh_cmd(ssh_port: u16) -> Command {
     let mut command = Command::new("ssh");
 
+    command.args(["-l", "root", "-p", &ssh_port.to_string()]);
     command.args([
-        "-l",
-        "root",
-        "-p",
-        "10022",
         "-o",
         "UserKnownHostsFile=/dev/null",
         "-o",
@@ -171,10 +272,10 @@ fn vm_ssh_cmd(_config: &RunConfig) -> Command {
     command
 }
 
-fn ping_vm_ssh(config: &RunConfig) -> Result<()> {
+fn ping_vm_ssh(ssh_port: u16) -> Result<()> {
     let mut ping_ok = false;
     for _ in 0..10 {
-        let mut command = vm_ssh_cmd(config);
+        let mut command = vm_ssh_cmd(ssh_port);
         command.arg("true");
         let exit_code = command
             .spawn()?
@@ -195,8 +296,8 @@ fn ping_vm_ssh(config: &RunConfig) -> Result<()> {
     Ok(())
 }
 
-fn vm_ssh_shutdown(config: &RunConfig) -> Result<()> {
-    let mut command = vm_ssh_cmd(config);
+fn vm_ssh_shutdown(ssh_port: u16) -> Result<()> {
+    let mut command = vm_ssh_cmd(ssh_port);
     command.arg("poweroff");
     // ssh will return nonzero exit status when connection is dropped
     command.spawn()?.wait()?;
@@ -245,6 +346,7 @@ fn qemu_virtiofs_args_all(config: &RunConfig) -> Result<impl Iterator<Item = imp
 fn qemu_args<'a>(
     command: &'a mut Command,
     config: &RunConfig,
+    ssh_port: u16,
     build_dir: &Path,
     initrd_path: impl AsRef<Path>,
 ) -> Result<&'a mut Command> {
@@ -252,7 +354,7 @@ fn qemu_args<'a>(
         "-name",
         "kernel-test,debug-threads=on",
         "-nic",
-        "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:10022-:22",
+        &format!("user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"),
         "-smp",
         &format!("{}", config.smp),
     ]);
@@ -307,13 +409,43 @@ fn qemu_args<'a>(
 
 fn qemu_cmd(
     config: &RunConfig,
+    ssh_port: u16,
     build_dir: &Path,
     initrd_path: impl AsRef<Path>,
 ) -> Result<Command> {
     let mut command = Command::new(&config.qemu);
-    qemu_args(&mut command, config, build_dir, initrd_path)?;
+    qemu_args(&mut command, config, ssh_port, build_dir, initrd_path)?;
     if config.serial != Serial::StdIO {
         command.stdin(Stdio::null());
     }
     Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picked_port_is_free() {
+        let port = pick_free_port().unwrap();
+        assert_ne!(port, 0);
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    }
+
+    #[test]
+    fn forward_detects_hostfwd_error() {
+        let message = b"qemu-system-x86_64: -nic user,hostfwd=tcp:127.0.0.1:1-:22: \
+Could not set up host forwarding rule 'tcp:127.0.0.1:1-:22'\n";
+        let mut output = Vec::new();
+        assert!(forward_qemu_stderr(&message[..], &mut output));
+        assert_eq!(output, message);
+    }
+
+    #[test]
+    fn forward_ignores_other_errors() {
+        let message = b"qemu-system-x86_64: failed to initialize kvm\n";
+        let mut output = Vec::new();
+        assert!(!forward_qemu_stderr(&message[..], &mut output));
+        assert_eq!(output, message);
+    }
 }

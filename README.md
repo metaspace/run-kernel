@@ -45,6 +45,18 @@ cp <path/to/run/kernel/src>/examples/* nixos/
 run-kernel --serial=stdio --share=share:./ --flake=./nixos --kernel=<path/to/your/kernel>
 ```
 
+# SSH access
+
+`run-kernel` forwards a TCP port on `127.0.0.1` of the host to port 22 of the
+VM. The `--ssh`, `--ssh_command` and `--ping_ssh` options use this port to
+reach the VM.
+
+By default (`--ssh_port=0`), a free port is picked for each run, so several
+VMs can run on the same host at the same time. Should another process grab the
+port before `qemu` binds it, `run-kernel` picks a new port and starts `qemu`
+again, up to 5 times. Use `--ssh_port=<port>` to use a fixed port instead. In
+that case `run-kernel` fails if the port is in use.
+
 # Requirements
 
  - cargo (build-time only)

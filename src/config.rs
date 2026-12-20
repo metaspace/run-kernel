@@ -70,6 +70,10 @@ pub(crate) struct RunConfig {
     #[source(clap, config, default)]
     pub(crate) ping_ssh: bool,
 
+    /// Host port forwarded to the ssh port of the guest. 0 picks a free port.
+    #[source(clap, config, default = 0)]
+    pub(crate) ssh_port: u16,
+
     #[source(clap, config, default)]
     pub(crate) boot: Boot,
 
