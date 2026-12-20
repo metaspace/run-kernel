@@ -4,6 +4,7 @@ mod command;
 mod config;
 mod run;
 mod signal;
+mod terminal;
 
 fn main() -> Result<()> {
     let args = config::get_config()?;

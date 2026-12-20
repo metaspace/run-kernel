@@ -4,6 +4,7 @@ use crate::{
     command::{self, CheckExitCode, Command},
     config::{self, RunConfig, Serial},
     signal,
+    terminal::TerminalGuard,
 };
 use anyhow::{anyhow, Context};
 use std::{
@@ -56,6 +57,9 @@ fn build_nixos_expression(config: &RunConfig) -> Result<(tempfile::TempDir, Path
 }
 
 pub(crate) fn run_kernel(config: &RunConfig) -> Result {
+    // Dropped last, after all children have exited.
+    let _terminal_guard = TerminalGuard::save();
+
     let (_out_link_dir, build_dir) =
         build_nixos_expression(config).context("Failed to build nixos expression")?;
 
