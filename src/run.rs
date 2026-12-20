@@ -87,6 +87,12 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
         let _ = qemu.kill();
     });
 
+    eprintln!("run-kernel: ssh port {ssh_port}");
+    if let Some(ssh_port_file) = &config.ssh_port_file {
+        write_ssh_port_file(Path::new(ssh_port_file), ssh_port)
+            .with_context(|| format!("Failed to write ssh port to {ssh_port_file}"))?;
+    }
+
     if config.serial == Serial::StdIO {
         qemu_guard.wait()?;
         return Ok(());
@@ -225,6 +231,20 @@ fn start_qemu(config: &RunConfig, build_dir: &Path, initrd_path: &Path) -> Resul
     }
 
     unreachable!("the last attempt always returns")
+}
+
+/// Writes `ssh_port` to `path`.
+///
+/// The file is replaced atomically, so readers never see partial content.
+fn write_ssh_port_file(path: &Path, ssh_port: u16) -> Result {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    writeln!(file, "{ssh_port}")?;
+    file.persist(path)?;
+    Ok(())
 }
 
 fn virtiofs_get_socket_path(config: &RunConfig, path: &Path) -> Result<PathBuf> {
@@ -430,6 +450,15 @@ mod tests {
         let port = pick_free_port().unwrap();
         assert_ne!(port, 0);
         TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    }
+
+    #[test]
+    fn ssh_port_file_contains_port() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("port");
+        write_ssh_port_file(&path, 1234).unwrap();
+        write_ssh_port_file(&path, 4321).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4321\n");
     }
 
     #[test]

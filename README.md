@@ -57,6 +57,21 @@ port before `qemu` binds it, `run-kernel` picks a new port and starts `qemu`
 again, up to 5 times. Use `--ssh_port=<port>` to use a fixed port instead. In
 that case `run-kernel` fails if the port is in use.
 
+Once `qemu` has started, `run-kernel` prints the port to stderr:
+
+```text
+run-kernel: ssh port 34567
+```
+
+Tools that need the port can pass `--ssh_port_file=<path>`. `run-kernel` then
+writes the port number, followed by a newline, to `<path>` once `qemu` has
+started and before the guest has booted. The file is replaced atomically and
+is left in place when the VM exits. To connect manually:
+
+```shell
+ssh -p "$(cat <path>)" -l root -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=off localhost
+```
+
 # Requirements
 
  - cargo (build-time only)

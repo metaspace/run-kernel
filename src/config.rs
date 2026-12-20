@@ -74,6 +74,10 @@ pub(crate) struct RunConfig {
     #[source(clap, config, default = 0)]
     pub(crate) ssh_port: u16,
 
+    /// File to write the host ssh port to once qemu has started.
+    #[source(clap, config, default = "None")]
+    pub(crate) ssh_port_file: Option<String>,
+
     #[source(clap, config, default)]
     pub(crate) boot: Boot,
 
