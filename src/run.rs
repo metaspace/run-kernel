@@ -52,15 +52,23 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
         .into_iter()
         .map(|share| {
             let (tag, path) = share;
-            virtiofsd_cmd(config, tag.as_str(), &path)?
+            let socket_path = virtiofs_get_socket_path(config, &path)?;
+            let daemon = virtiofsd_cmd(config, tag.as_str(), &path)?
                 .spawn()
-                .context("Failed to spawn virtiofsd")
+                .context("Failed to spawn virtiofsd")?;
+            Ok((daemon, socket_path))
         })
         .collect::<Result<Vec<_>>>()?;
 
     let mut virtio_guard = drop_guard::guard(virtio_daemons, |daemons| {
-        for mut daemon in daemons {
+        for (mut daemon, socket_path) in daemons {
             let _ = daemon.kill();
+            let _ = daemon.wait();
+            // virtiofsd also leaves a pid file next to the socket.
+            let mut pid_file = socket_path.clone().into_os_string();
+            pid_file.push(".pid");
+            let _ = std::fs::remove_file(pid_file);
+            let _ = std::fs::remove_file(socket_path);
         }
     });
 
@@ -70,7 +78,7 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
     // shortly after (bad subid mapping, missing socket dir, ...). Poll each
     // child so we surface that instead of silently launching qemu against a
     // socket nobody is listening on.
-    for daemon in virtio_guard.iter_mut() {
+    for (daemon, _) in virtio_guard.iter_mut() {
         if let Some(status) = daemon.try_wait()? {
             return Err(anyhow!(
                 "virtiofsd/unshare exited before qemu launch: {status}"
@@ -247,10 +255,18 @@ fn write_ssh_port_file(path: &Path, ssh_port: u16) -> Result {
     Ok(())
 }
 
+/// Returns the path of the virtiofsd socket for the share at `path`.
+///
+/// The name includes the process id, so that several instances can share
+/// the same directory at the same time.
 fn virtiofs_get_socket_path(config: &RunConfig, path: &Path) -> Result<PathBuf> {
     let mut socket_path = PathBuf::from(&config.virtiofsd_socket_dir);
     let path = std::path::absolute(std::fs::canonicalize(path)?)?;
-    socket_path.push(path.as_os_str().to_string_lossy().replace('/', "_"));
+    socket_path.push(format!(
+        "{}{}",
+        std::process::id(),
+        path.as_os_str().to_string_lossy().replace('/', "_")
+    ));
     Ok(socket_path)
 }
 
