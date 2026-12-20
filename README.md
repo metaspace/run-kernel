@@ -72,6 +72,18 @@ is left in place when the VM exits. To connect manually:
 ssh -p "$(cat <path>)" -l root -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=off localhost
 ```
 
+# Stopping a VM
+
+A VM never outlives `run-kernel`. On `SIGTERM`, `SIGINT` or `SIGHUP`,
+`run-kernel` stops `qemu`, `virtiofsd` and any `ssh` or `nix` process it
+started, removes the `virtiofsd` sockets and temporary files, and then exits
+by the same signal. If `run-kernel` is killed with `SIGKILL`, the kernel sends
+`SIGTERM` to its children instead. In that case the `virtiofsd` pid files in
+the socket directory and the temporary files are left behind.
+
+With `--serial=stdio`, the terminal is in raw mode while `qemu` runs, so
+Ctrl-C goes to the guest. Press Ctrl-A x to quit `qemu`.
+
 # Requirements
 
  - cargo (build-time only)

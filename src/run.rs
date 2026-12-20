@@ -3,6 +3,7 @@
 use crate::{
     command::{self, CheckExitCode, Command},
     config::{self, RunConfig, Serial},
+    signal,
 };
 use anyhow::{anyhow, Context};
 use std::{
@@ -11,7 +12,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, ExitStatus, Stdio},
-    thread::{self, sleep},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -43,14 +44,13 @@ fn build_nixos_expression(config: &RunConfig) -> Result<(tempfile::TempDir, Path
     );
     let out_link_dir = tempfile::Builder::new().prefix("run-kernel-").tempdir()?;
     let out_link = out_link_dir.path().join("result");
-    Command::new("nix")
+    let mut nix = Command::new("nix")
         .arg("build")
         .arg("--out-link")
         .arg(&out_link)
         .arg(flake)
-        .spawn()?
-        .wait()?
-        .check_status()?;
+        .spawn()?;
+    signal::wait_child(&mut nix)?.check_status()?;
     let build_dir = std::fs::read_link(&out_link)?;
     Ok((out_link_dir, build_dir))
 }
@@ -84,7 +84,7 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
         }
     });
 
-    sleep(Duration::from_secs(1));
+    signal::sleep_checked(Duration::from_secs(1))?;
 
     // spawn() only catches exec failures; unshare/virtiofsd can still exit
     // shortly after (bad subid mapping, missing socket dir, ...). Poll each
@@ -104,7 +104,7 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
 
     let (qemu, ssh_port) = start_qemu(config, &build_dir, &initrd_path)?;
     let mut qemu_guard = drop_guard::guard(qemu, |mut qemu| {
-        let _ = qemu.kill();
+        signal::stop_child(&mut qemu);
     });
 
     eprintln!("run-kernel: ssh port {ssh_port}");
@@ -114,7 +114,7 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
     }
 
     if config.serial == Serial::StdIO {
-        qemu_guard.wait()?;
+        signal::wait_child(&mut qemu_guard)?;
         return Ok(());
     }
 
@@ -129,10 +129,10 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
         if let Some(ssh_command) = &config.ssh_command {
             command.arg(ssh_command);
         }
-        command.spawn()?.wait()?;
+        signal::wait_child(&mut command.spawn()?)?;
         vm_ssh_shutdown(ssh_port).context("Failed to shut down VM via ssh")?;
     } else {
-        qemu_guard.wait()?;
+        signal::wait_child(&mut qemu_guard)?;
         return Ok(());
     }
 
@@ -143,7 +143,7 @@ pub(crate) fn run_kernel(config: &RunConfig) -> Result {
                 ok = true;
                 break;
             }
-            sleep(Duration::from_millis(500));
+            signal::sleep_checked(Duration::from_millis(500))?;
         }
         if !ok {
             print!("Qemu did not shut down, killing it");
@@ -200,7 +200,7 @@ fn wait_qemu_startup(qemu: &mut Child) -> Result<Option<ExitStatus>> {
         if let Some(status) = qemu.try_wait()? {
             return Ok(Some(status));
         }
-        sleep(Duration::from_millis(50));
+        signal::sleep_checked(Duration::from_millis(50))?;
     }
     Ok(None)
 }
@@ -232,7 +232,7 @@ fn start_qemu(config: &RunConfig, build_dir: &Path, initrd_path: &Path) -> Resul
             Ok(None) => return Ok((qemu, ssh_port)),
             Ok(Some(status)) => status,
             Err(error) => {
-                let _ = qemu.kill();
+                signal::stop_child(&mut qemu);
                 return Err(error);
             }
         };
@@ -325,16 +325,14 @@ fn ping_vm_ssh(ssh_port: u16) -> Result<()> {
     for _ in 0..10 {
         let mut command = vm_ssh_cmd(ssh_port);
         command.arg("true");
-        let exit_code = command
-            .spawn()?
-            .wait()?
+        let exit_code = signal::wait_child(&mut command.spawn()?)?
             .code()
             .ok_or(anyhow!("Failed to get exit status of ssh ping process"))?;
         if exit_code == 0 {
             ping_ok = true;
             break;
         }
-        sleep(Duration::from_millis(300));
+        signal::sleep_checked(Duration::from_millis(300))?;
     }
 
     if !ping_ok {
@@ -348,7 +346,7 @@ fn vm_ssh_shutdown(ssh_port: u16) -> Result<()> {
     let mut command = vm_ssh_cmd(ssh_port);
     command.arg("poweroff");
     // ssh will return nonzero exit status when connection is dropped
-    command.spawn()?.wait()?;
+    signal::wait_child(&mut command.spawn()?)?;
     Ok(())
 }
 

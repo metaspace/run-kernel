@@ -3,6 +3,7 @@ use anyhow::Result;
 mod command;
 mod config;
 mod run;
+mod signal;
 
 fn main() -> Result<()> {
     let args = config::get_config()?;
@@ -12,6 +13,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    signal::install_handlers()?;
+
     let config = &args.config;
-    run::run_kernel(&config.run_config)
+    let result = run::run_kernel(&config.run_config);
+    signal::exit_with_received();
+    result
 }
